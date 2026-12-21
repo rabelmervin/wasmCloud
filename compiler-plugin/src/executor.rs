@@ -6,7 +6,7 @@ use kube::{
     discovery, Client,
 };
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The label Kompilre finds an app's workload by. Written by the chart, and by
@@ -80,16 +80,7 @@ pub fn compile_and_deploy(
     if app_id.trim().is_empty() {
         return Err("compile_and_deploy called without an app_id".to_string());
     }
-    let image_tag = {
-        let (_, schema_content) = files
-            .iter()
-            .find(|(n,_)| n == "schema.json")
-            .ok_or_else(|| "schema.json not found from entity files - cannot derive image tag".to_string())?;
-        let mut hasher = Sha256::new();
-        hasher.update(schema_content.as_bytes());
-        let hex = format!("{:x}", hasher.finalize());
-        hex[..12].to_string()
-    };
+    let image_tag = schema_hash(files)?;
 
     tracing::info!(
         plugin = "kompilre-compiler",
@@ -99,7 +90,42 @@ pub fn compile_and_deploy(
     );
     
     let root = Path::new(repo_root);
+    let wasm_path = write_and_build(files, root)?;
+    let image_ref = push_entities(&wasm_path, registry_url, &image_tag)?;
 
+    // ── Step 4: patch the entities component image in the existing WorkloadDeployment
+    // Set SKIP_DEPLOY=1 to skip kubectl (useful when testing without k8s).
+    if std::env::var("SKIP_DEPLOY").as_deref() == Ok("1") {
+        tracing::info!(plugin = "kompilre-compiler", "SKIP_DEPLOY=1 — skipping kubectl patch");
+        return Ok(image_ref);
+    }
+    let target = deploy_entities_image(app_id, &image_ref, repo_root, provision)?;
+
+    tracing::info!(
+        plugin = "kompilre-compiler",
+        image = %image_ref,
+        target = %target,
+        "entities hot-swapped in wasmCloud"
+    );
+    // Return the bare image ref, not a sentence: the caller publishes it to
+    // `entities.ready` so downstream orchestration (the provisioner) can act on it.
+    Ok(image_ref)
+}
+
+/// schema_hash returns the first 12 hex digits of schema.json's sha256: the entities image tag.
+pub(crate) fn schema_hash(files: &[(String, String)]) -> Result<String, String> {
+    let (_, schema_content) = files
+        .iter()
+        .find(|(n, _)| n == "schema.json")
+        .ok_or_else(|| "schema.json not found from entity files - cannot derive image tag".to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(schema_content.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    Ok(hex[..12].to_string())
+}
+
+/// write_and_build writes the generated files and schema.json, runs wash build and returns the wasm's path.
+pub(crate) fn write_and_build(files: &[(String, String)], root: &Path) -> Result<PathBuf, String> {
     // ── Step 1: write entity .rs files ───────────────────────────────────────
     let generated_dir = root.join("crates/entities/generated");
     std::fs::create_dir_all(&generated_dir)
@@ -169,23 +195,41 @@ pub fn compile_and_deploy(
     }
     tracing::info!(plugin = "kompilre-compiler", "wash build succeeded");
 
-    // ── Step 3: OCI push ─────────────────────────────────────────────────────
     // wasmcloud.toml destination = "../../build/entities.wasm" → relative to
     // crates/entities/, resolves to <repo_root>/build/entities.wasm
     let wasm_path = root.join("build/entities.wasm");
     if !wasm_path.exists() {
         return Err(format!("built wasm not found at {}", wasm_path.display()));
     }
+    Ok(wasm_path)
+}
 
-    let image_name = "graphily/entities";
-    let registry_host = registry_url.trim_end_matches('/')
+/// short_name is the app's DNS-safe chart name (app.name); the app id stays the identifier on the label.
+pub(crate) fn short_name(app_id: &str) -> String {
+    app_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(20)
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// WASM_LAYER is the media type wasmCloud hosts accept for a component layer.
+pub(crate) const WASM_LAYER: &str = "application/vnd.module.wasm.content.layer.v1+wasm";
+
+/// registry_host strips the scheme and a trailing slash off a registry URL.
+pub(crate) fn registry_host(registry_url: &str) -> &str {
+    registry_url
+        .trim_end_matches('/')
         .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let image_ref  = format!("{registry_host}/{image_name}:{image_tag}");
-    let layer_arg  = format!(
-        "{}:application/vnd.module.wasm.content.layer.v1+wasm",
-        wasm_path.display()
-    );
+        .trim_start_matches("http://")
+}
+
+/// push_entities pushes entities.wasm as <registry>/graphily/entities:<tag> and returns that ref.
+pub(crate) fn push_entities(wasm_path: &Path, registry_url: &str, image_tag: &str) -> Result<String, String> {
+    // ── Step 3: OCI push ─────────────────────────────────────────────────────
+    let image_ref = format!("{}/graphily/entities:{image_tag}", registry_host(registry_url));
+    let layer_arg = format!("{}:{WASM_LAYER}", wasm_path.display());
 
     tracing::info!(plugin = "kompilre-compiler", image = %image_ref, "pushing to OCI");
 
@@ -199,23 +243,6 @@ pub fn compile_and_deploy(
         return Err(format!("oras push failed:\n{stderr}"));
     }
     tracing::info!(plugin = "kompilre-compiler", "OCI push succeeded");
-
-    // ── Step 4: patch the entities component image in the existing WorkloadDeployment
-    // Set SKIP_DEPLOY=1 to skip kubectl (useful when testing without k8s).
-    if std::env::var("SKIP_DEPLOY").as_deref() == Ok("1") {
-        tracing::info!(plugin = "kompilre-compiler", "SKIP_DEPLOY=1 — skipping kubectl patch");
-        return Ok(image_ref);
-    }
-    let target = deploy_entities_image(app_id, &image_ref, repo_root, provision)?;
-
-    tracing::info!(
-        plugin = "kompilre-compiler",
-        image = %image_ref,
-        target = %target,
-        "entities hot-swapped in wasmCloud"
-    );
-    // Return the bare image ref, not a sentence: the caller publishes it to
-    // `entities.ready` so downstream orchestration (the provisioner) can act on it.
     Ok(image_ref)
 }
 
@@ -429,14 +456,7 @@ async fn provision_app(
     spec: &Provision,
     hash: &str,
 ) -> Result<String, String> {
-    // A DNS-safe short name for the Kubernetes object names; the app_id remains the
-    // authoritative identifier and lives on the label.
-    let short: String = app_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(20)
-        .collect::<String>()
-        .to_lowercase();
+    let short = short_name(app_id);
     let release = format!("app-{short}");
     let chart = Path::new(repo_root).join("k8s/chart");
 

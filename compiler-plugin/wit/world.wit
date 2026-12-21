@@ -23,6 +23,16 @@ interface compiler-api {
         app-id: string,
         provision: option<provision-spec>,
     ) -> result<string, string>;
+
+    /// Receive generated entity .rs files and write the app's Data API package (a zip with
+    /// the images as OCI layouts, the app chart, push-images.sh, a README and the generated
+    /// source). An entities build of the same schema hash is reused. Deploys nothing;
+    /// returns the package's path.
+    compile-and-export: func(
+        files: list<entity-file>,
+        registry-url: string,
+        app-id: string,
+    ) -> result<string, string>;
 }
 
 /// Host-side world: the host (wash-runtime plugin) fulfils these imports

@@ -5,6 +5,7 @@
 //!   ClusterHostBuilder::with_plugin(Arc::new(CompilerProvider::new()))
 
 pub mod executor;
+pub mod export;
 pub mod host_plugin;
 
 pub(crate) static GLOBAL_PROVIDER: std::sync::OnceLock<CompilerProvider> =

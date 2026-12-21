@@ -57,34 +57,72 @@ impl<'a> bindings::kompilre::compiler::compiler_api::Host for ActiveCtx<'a> {
             .map(|f| (f.name, f.content))
             .collect();
 
-        let build_timeout_secs = std::env::var("COMPILER_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(300);
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(build_timeout_secs),
-            tokio::task::spawn_blocking(move || {
-                crate::executor::compile_and_deploy(
-                    &entity_files,
-                    &repo_root,
-                    &registry_url,
-                    &app_id,
-                    provision_owned.as_ref(),
-                )
-            }),
-        )
+        run_with_timeout("compile-and-deploy", move || {
+            crate::executor::compile_and_deploy(
+                &entity_files,
+                &repo_root,
+                &registry_url,
+                &app_id,
+                provision_owned.as_ref(),
+            )
+        })
         .await
-        .map_err(|_| wasmtime::Error::msg(format!("compile_and_deploy timed out after {build_timeout_secs}s")))?
-        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-
-        match &result {
-            Ok(msg) => tracing::info!(plugin = "kompilre-compiler", msg = %msg, "compile-and-deploy succeeded"),
-            Err(e)  => tracing::error!(plugin = "kompilre-compiler", err = %e, "compile-and-deploy failed"),
-        }
-
-        Ok(result)
     }
+
+    async fn compile_and_export(
+        &mut self,
+        files: Vec<bindings::kompilre::compiler::compiler_api::EntityFile>,
+        registry_url: String,
+        app_id: String,
+    ) -> wasmtime::Result<Result<String, String>> {
+        tracing::info!(
+            plugin = "kompilre-compiler",
+            files = files.len(),
+            registry = %registry_url,
+            app_id = %app_id,
+            "compile-and-export called"
+        );
+
+        let Some(plugin) = crate::GLOBAL_PROVIDER.get() else {
+            return Ok(Err("CompilerProvider not initialized — host.start() not called".to_string()));
+        };
+        let repo_root = plugin.repo_root.clone();
+        let entity_files: Vec<(String, String)> = files
+            .into_iter()
+            .map(|f| (f.name, f.content))
+            .collect();
+
+        run_with_timeout("compile-and-export", move || {
+            crate::export::compile_and_export(&entity_files, &repo_root, &registry_url, &app_id)
+        })
+        .await
+    }
+}
+
+/// run_with_timeout runs a blocking build job off the async runtime, bounded by COMPILER_TIMEOUT_SECS.
+async fn run_with_timeout<F>(what: &'static str, job: F) -> wasmtime::Result<Result<String, String>>
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    let build_timeout_secs = std::env::var("COMPILER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(build_timeout_secs),
+        tokio::task::spawn_blocking(job),
+    )
+    .await
+    .map_err(|_| wasmtime::Error::msg(format!("{what} timed out after {build_timeout_secs}s")))?
+    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+    match &result {
+        Ok(msg) => tracing::info!(plugin = "kompilre-compiler", msg = %msg, "{what} succeeded"),
+        Err(e) => tracing::error!(plugin = "kompilre-compiler", err = %e, "{what} failed"),
+    }
+
+    Ok(result)
 }
 
 // ── HostPlugin trait implementation ──────────────────────────────────────────
