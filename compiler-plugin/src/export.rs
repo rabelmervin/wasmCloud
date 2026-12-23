@@ -1,14 +1,19 @@
 //! The Data API export: builds an app's entities, or reuses the build of the same schema hash,
 //! and writes the package a user runs on their own cluster (the images as OCI layouts, the app
-//! chart, values.yaml, push-images.sh, a README and the generated source) as one zip.
+//! chart, values.yaml, push-images.sh, a README, the entities source and build-entities.sh) as one zip.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::executor::{push_entities, registry_host, schema_hash, short_name, write_and_build, WASM_LAYER};
 
-/// PLATFORM_COMPONENTS are the Graphily components every app shares; the package ships them beside entities.
-const PLATFORM_COMPONENTS: [&str; 4] = ["gateway", "data-engine", "security", "actions"];
+/// PACKAGE_LAYOUT numbers what a package contains; a stored package of another layout is rebuilt, not
+/// served. 1: all five images, chart, generated code. 2: plus the entities source and
+/// build-entities.sh. 3: entities only; the shared components come with the platform release it names.
+const PACKAGE_LAYOUT: u32 = 3;
+
+/// LAYOUT_FILE records PACKAGE_LAYOUT inside the zip.
+const LAYOUT_FILE: &str = ".kompilre-package";
 
 /// compile_and_export writes the app's Data API package, reusing an earlier package or build; returns the zip's path.
 pub fn compile_and_export(
@@ -28,8 +33,16 @@ pub fn compile_and_export(
     tracing::info!(plugin = "kompilre-compiler", app_id = %app_id, schema_hash = %hash, "compile-and-export start");
 
     if zip_path.exists() {
-        tracing::info!(plugin = "kompilre-compiler", package = %zip_path.display(), "package already exported for this schema, reused");
-        return stored(&zip_path);
+        match package_layout(&zip_path) {
+            Some(PACKAGE_LAYOUT) => {
+                tracing::info!(plugin = "kompilre-compiler", package = %zip_path.display(), "package already exported for this schema, reused");
+                return stored(&zip_path, false);
+            }
+            found => {
+                tracing::info!(plugin = "kompilre-compiler", package = %zip_path.display(), layout = ?found, current = PACKAGE_LAYOUT, "package written by an older Kompilre, rebuilt");
+                std::fs::remove_file(&zip_path).map_err(|e| format!("remove {}: {e}", zip_path.display()))?;
+            }
+        }
     }
 
     let registry = registry_host(registry_url).to_string();
@@ -47,13 +60,26 @@ pub fn compile_and_export(
     let _ = std::fs::remove_dir_all(&staging);
     written?;
     tracing::info!(plugin = "kompilre-compiler", package = %zip_path.display(), "Data API package written");
-    stored(&zip_path)
+    stored(&zip_path, true)
 }
 
-/// stored copies the package to the export bucket when one is configured; returns its URL, else its path.
-fn stored(zip_path: &Path) -> Result<String, String> {
+/// package_layout reads the PACKAGE_LAYOUT a stored zip was written with; None for a zip from before
+/// the layout was recorded.
+fn package_layout(zip_path: &Path) -> Option<u32> {
+    let out = Command::new("unzip").arg("-p").arg(zip_path).arg(LAYOUT_FILE).output().ok()?;
+    out.status.success().then(|| parse_layout(&String::from_utf8_lossy(&out.stdout)))?
+}
+
+/// parse_layout reads `layout=<n>` from a LAYOUT_FILE.
+fn parse_layout(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| line.strip_prefix("layout=")).and_then(|v| v.trim().parse().ok())
+}
+
+/// stored copies the package to the export bucket when one is configured; returns its URL, else its
+/// path. A freshly written package replaces the bucket's copy; a reused one is uploaded only if missing.
+fn stored(zip_path: &Path, fresh: bool) -> Result<String, String> {
     match UploadTarget::from_env() {
-        Some(target) => target.upload(zip_path),
+        Some(target) => target.upload(zip_path, fresh),
         None => Ok(zip_path.display().to_string()),
     }
 }
@@ -85,11 +111,12 @@ impl UploadTarget {
         format!("{}/{}/data-api/{file_name}", self.url, self.bucket)
     }
 
-    /// upload puts the zip in the bucket (creating the bucket on first use) unless it is there already.
-    fn upload(&self, zip_path: &Path) -> Result<String, String> {
+    /// upload puts the zip in the bucket (creating the bucket on first use); with `replace` false it
+    /// keeps a copy that is there already.
+    fn upload(&self, zip_path: &Path, replace: bool) -> Result<String, String> {
         let file_name = zip_path.file_name().and_then(|n| n.to_str()).unwrap_or("package.zip");
         let url = self.object_url(file_name);
-        if self.curl(&["--head", &url]).is_ok() {
+        if !replace && self.curl(&["--head", &url]).is_ok() {
             tracing::info!(plugin = "kompilre-compiler", url = %url, "package already in the export bucket");
             return Ok(url);
         }
@@ -141,19 +168,55 @@ fn export_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join("build/exports"))
 }
 
-/// platform_version is the tag of the shared components the package ships: KOMPILRE_PLATFORM_VERSION, else latest.
-fn platform_version() -> String {
-    std::env::var("KOMPILRE_PLATFORM_VERSION")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "latest".to_string())
+/// Platform is the Betty Blocks platform release a package runs on. Its version is also the tag of
+/// the shared Graphily components (gateway, data-engine, security, actions), which come with it.
+struct Platform {
+    version: String,
+    wasmcloud: Option<String>,
 }
 
-/// package_images lists the package's images as (name, tag): entities first, then the shared components.
-fn package_images(hash: &str, version: &str) -> Vec<(String, String)> {
-    std::iter::once(("entities".to_string(), hash.to_string()))
-        .chain(PLATFORM_COMPONENTS.iter().map(|c| (c.to_string(), version.to_string())))
-        .collect()
+impl Platform {
+    /// read takes the release from the platform chart in the repo (k8s/platform/Chart.yaml);
+    /// KOMPILRE_PLATFORM_VERSION overrides its version.
+    fn read(root: &Path) -> Result<Platform, String> {
+        let chart_path = root.join("k8s/platform/Chart.yaml");
+        let from_chart = std::fs::read_to_string(&chart_path).ok().and_then(|chart| platform_release(&chart));
+        let env_version = std::env::var("KOMPILRE_PLATFORM_VERSION").ok().filter(|v| !v.trim().is_empty());
+        match (env_version, from_chart) {
+            (Some(version), chart) => Ok(Platform { version, wasmcloud: chart.and_then(|p| p.wasmcloud) }),
+            (None, Some(chart)) => Ok(chart),
+            (None, None) => Err(format!(
+                "no platform release to build the package for: {} has no version and KOMPILRE_PLATFORM_VERSION is unset",
+                chart_path.display()
+            )),
+        }
+    }
+
+    /// name is how a README names the release: "<version> (wasmCloud <release>)".
+    fn name(&self) -> String {
+        match &self.wasmcloud {
+            Some(release) => format!("{} (wasmCloud {release})", self.version),
+            None => self.version.clone(),
+        }
+    }
+}
+
+/// platform_release reads the platform chart's top-level `version` and `appVersion` (the wasmCloud release).
+fn platform_release(chart_yaml: &str) -> Option<Platform> {
+    let field = |key: &str| {
+        chart_yaml
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(|v| v.trim().trim_matches('"').to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some(Platform { version: field("version:")?, wasmcloud: field("appVersion:") })
+}
+
+/// package_images lists the package's images as (name, tag): only the app's entities, built for its
+/// schema; the shared components come with the platform release.
+fn package_images(hash: &str) -> Vec<(String, String)> {
+    vec![("entities".to_string(), hash.to_string())]
 }
 
 /// write_package fills `staging` with the package's files.
@@ -171,8 +234,8 @@ fn write_package(
     let images_dir = staging.join("images");
     std::fs::create_dir_all(&images_dir).map_err(|e| format!("create {}: {e}", images_dir.display()))?;
 
-    let version = platform_version();
-    let images = package_images(hash, &version);
+    let platform = Platform::read(root)?;
+    let images = package_images(hash);
     for (name, tag) in &images {
         let source = format!("{registry}/graphily/{name}:{tag}");
         let layout = format!("{name}:{tag}");
@@ -181,7 +244,7 @@ fn write_package(
     }
 
     copy_dir(&root.join("k8s/chart"), &staging.join("chart"))?;
-    write_file(&staging.join("values.yaml"), &values_yaml(app_id, hash, &version))?;
+    write_file(&staging.join("values.yaml"), &values_yaml(app_id, hash, &platform.version))?;
     write_source(&staging.join("source"), files, root)?;
     let script = staging.join("push-images.sh");
     write_file(&script, &push_images_sh(&images))?;
@@ -189,8 +252,8 @@ fn write_package(
     let build_script = staging.join("build-entities.sh");
     write_file(&build_script, &build_entities_sh())?;
     set_executable(&build_script)?;
-    write_file(&staging.join("README.md"), &readme(app_id, hash, &version))?;
-    Ok(())
+    write_file(&staging.join("README.md"), &readme(app_id, hash, &platform))?;
+    write_file(&staging.join(LAYOUT_FILE), &format!("layout={PACKAGE_LAYOUT}\n"))
 }
 
 /// ENTITIES_CRATE are the parts of crates/entities every app shares; the app's own code goes in generated/.
@@ -289,6 +352,9 @@ const VALUES_YAML: &str = r#"# Data API values for app @APP_ID@, written by Komp
 
 # registry is where ./push-images.sh copied the images; the cluster pulls from it.
 registry: ""
+# platformVersion is the Betty Blocks platform release this app runs on. The shared components
+# (gateway, data-engine, security, actions) come with it: the platform's push-images.sh pushes them
+# into the same registry under this tag.
 platformVersion: "@VERSION@"
 
 app:
@@ -344,7 +410,7 @@ for schema `@HASH@`: when the app's data model changes, download a new package.
 
 | Path | What |
 |---|---|
-| `images/` | the Data API's five WebAssembly components as OCI image layouts: `entities` is built for this app, the other four are Graphily `@VERSION@` |
+| `images/` | the app's `entities` WebAssembly component as an OCI image layout, built for this app; the Data API's four other components come with the platform |
 | `chart/` | the Helm chart that deploys the Data API workload with its ConfigMap and Secret |
 | `values.yaml` | this app's chart values; fill in the empty ones |
 | `push-images.sh` | copies `images/` into your registry |
@@ -353,22 +419,30 @@ for schema `@HASH@`: when the app's data model changes, download a new package.
 
 ## Before you start
 
-- A Kubernetes cluster with the Betty Blocks platform chart installed once: the wasmCloud
-  runtime-operator, NATS and the Graphily host.
-- A container registry the cluster pulls from, and `oras` and `helm` on your machine.
+- A Kubernetes cluster with the Betty Blocks platform @PLATFORM@ installed once: its own
+  download (`betty-platform-@VERSION@.zip`), which runs NATS, the wasmCloud runtime-operator and
+  the Graphily host. Push its images into the registry this package uses: they include the shared
+  Graphily components this chart runs (gateway, data-engine, security, actions), tagged `@VERSION@`.
+- A container registry the cluster pulls from, and `oras`, `helm` and `kubectl` on your machine.
 - A MySQL 8-compatible database the cluster can reach, holding the app's data.
 
 ## Install
 
 1. Push the images: `./push-images.sh <your registry>` (add `--to-plain-http` for a registry without TLS).
-2. Fill in `values.yaml`: `registry`, `app.host` and `app.dbUrl`.
+2. Fill in `values.yaml`: `registry`, `app.host` and `app.dbUrl`. `registry` is the address the
+   cluster pulls from, which can differ from the one you pushed to (on a local kind cluster, for
+   example, the registry container's address rather than `localhost`).
 3. Install into the chart's namespace (`graphily`, the `namespace` value):
    `helm install app-@NAME@ ./chart -f values.yaml --namespace graphily --create-namespace`
-4. Query it through the Graphily host, with `app.host` as the `Host` header. Replace `<Model>`
-   with one of the app's models:
+4. Wait until it is ready: `kubectl -n graphily get workloaddeployment app-@NAME@` shows `READY`
+   `True`. The first start pulls the images and takes about a minute.
+5. Query it through the Graphily host, the platform's `graphily-host` Service (namespace
+   `wasmcloud`, port 8081), with `app.host` as the `Host` header. From your machine, forward the
+   port first; replace `<Model>` with one of the app's models:
 
    ```sh
-   curl -X POST "http://<graphily host>/graphql/@APP_ID@" -H "Host: <app.host>" \
+   kubectl -n wasmcloud port-forward svc/graphily-host 8081:8081 &
+   curl -X POST "http://localhost:8081/graphql/@APP_ID@" -H "Host: <app.host>" \
      -H 'Content-Type: application/json' -d '{"query":"{ all<Model> { totalCount } }"}'
    ```
 
@@ -387,18 +461,21 @@ app shares. To run your own changes:
    It needs `rustup`, which installs the Rust version `source/rust-toolchain.toml` names, and `oras`.
 3. Set `app.schemaHash` in `values.yaml` to that tag and upgrade:
    `helm upgrade app-@NAME@ ./chart -f values.yaml --namespace graphily`
+4. Wait for `READY` `True` again (step 4 of Install) before you query: the old version keeps
+   answering until the new one has started.
 
 A package downloaded again after the data model changes is generated afresh and does not contain
 your changes: keep them in version control and apply them to the new `generated/` code.
 "#;
 
-/// readme renders README_MD for one app.
-fn readme(app_id: &str, hash: &str, version: &str) -> String {
+/// readme renders README_MD for one app and the platform release it runs on.
+fn readme(app_id: &str, hash: &str, platform: &Platform) -> String {
     README_MD
         .replace("@APP_ID@", app_id)
         .replace("@NAME@", &short_name(app_id))
         .replace("@HASH@", hash)
-        .replace("@VERSION@", version)
+        .replace("@PLATFORM@", &platform.name())
+        .replace("@VERSION@", &platform.version)
 }
 
 /// oras runs the oras CLI, in `dir` when given, and returns its stderr on failure.
@@ -493,49 +570,79 @@ mod tests {
 
     const APP: &str = "4aeeff65-984b-463a-a00c-3ecd2f68f882";
 
-    /// the_package_ships_entities_and_the_four_shared_components keeps entities on its schema tag.
+    /// platform is the release the tests' packages run on.
+    fn platform() -> Platform {
+        Platform { version: "0.2.0".into(), wasmcloud: Some("2.11.0".into()) }
+    }
+
+    /// the_package_ships_only_entities: the shared components come with the platform release.
     #[test]
-    fn the_package_ships_entities_and_the_four_shared_components() {
-        let images = package_images("abc123def456", "1.2.0");
-        let names: Vec<&str> = images.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["entities", "gateway", "data-engine", "security", "actions"]);
-        assert_eq!(images[0].1, "abc123def456");
-        assert!(images[1..].iter().all(|(_, tag)| tag == "1.2.0"));
+    fn the_package_ships_only_entities() {
+        assert_eq!(package_images("abc123def456"), [("entities".to_string(), "abc123def456".to_string())]);
     }
 
     /// values_fill_the_apps_own_values_and_leave_the_users_empty never ships a registry, host or DB.
     #[test]
     fn values_fill_the_apps_own_values_and_leave_the_users_empty() {
         let values: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&values_yaml(APP, "abc123def456", "latest")).expect("valid YAML");
+            serde_yaml_ng::from_str(&values_yaml(APP, "abc123def456", "0.2.0")).expect("valid YAML");
         assert_eq!(values["app"]["id"].as_str(), Some(APP));
         assert_eq!(values["app"]["name"].as_str(), Some("4aeeff65984b463aa00c"));
         assert_eq!(values["app"]["schemaHash"].as_str(), Some("abc123def456"));
-        assert_eq!(values["platformVersion"].as_str(), Some("latest"));
+        assert_eq!(values["platformVersion"].as_str(), Some("0.2.0"), "the platform release, never latest");
         for empty in [&values["registry"], &values["app"]["host"], &values["app"]["dbUrl"]] {
             assert_eq!(empty.as_str(), Some(""));
         }
     }
 
-    /// push_images_copies_every_image_where_the_chart_pulls_it_from matches the chart's image paths.
+    /// push_images_copies_entities_where_the_chart_pulls_it_from matches the chart's image path.
     #[test]
-    fn push_images_copies_every_image_where_the_chart_pulls_it_from() {
-        let script = push_images_sh(&package_images("abc123def456", "latest"));
+    fn push_images_copies_entities_where_the_chart_pulls_it_from() {
+        let script = push_images_sh(&package_images("abc123def456"));
         assert!(script.starts_with("#!/bin/sh\n"));
-        assert_eq!(script.matches("oras cp --from-oci-layout").count(), 5);
+        assert_eq!(script.matches("oras cp --from-oci-layout").count(), 1);
         assert!(script.contains(r#""entities:abc123def456" "$REGISTRY/graphily/entities:abc123def456""#));
-        assert!(script.contains(r#""data-engine:latest" "$REGISTRY/graphily/data-engine:latest""#));
     }
 
     /// the_readme_names_the_app_and_its_schema leaves no placeholder behind.
     #[test]
     fn the_readme_names_the_app_and_its_schema() {
-        let text = readme(APP, "abc123def456", "latest");
+        let text = readme(APP, "abc123def456", &platform());
         assert!(text.contains(APP) && text.contains("abc123def456"));
         assert!(text.contains(
             "helm install app-4aeeff65984b463aa00c ./chart -f values.yaml --namespace graphily --create-namespace"
         ));
         assert!(!text.contains('@'), "no placeholder left");
+    }
+
+    /// the_readme_says_which_platform_where_the_host_is_and_to_wait_for_ready covers what a first user missed.
+    #[test]
+    fn the_readme_says_which_platform_where_the_host_is_and_to_wait_for_ready() {
+        let text = readme(APP, "abc123def456", &platform());
+        assert!(text.contains("Betty Blocks platform 0.2.0 (wasmCloud 2.11.0) installed once"));
+        assert!(text.contains("betty-platform-0.2.0.zip") && text.contains("tagged `0.2.0`"));
+        assert!(text.contains("kubectl -n wasmcloud port-forward svc/graphily-host 8081:8081"));
+        assert!(text.contains("kubectl -n graphily get workloaddeployment app-4aeeff65984b463aa00c"));
+        assert!(!text.contains("<graphily host>"));
+    }
+
+    /// the_platform_release_is_read_from_the_platform_charts_top_level_fields, not its dependencies'.
+    #[test]
+    fn the_platform_release_is_read_from_the_platform_charts_top_level_fields() {
+        let chart = "apiVersion: v2\nname: betty-platform\nversion: 0.2.0\nappVersion: \"2.11.0\"\n\ndependencies:\n  - name: nats\n    version: 2.15.1\n";
+        let release = platform_release(chart).expect("a release");
+        assert_eq!((release.version.as_str(), release.name().as_str()), ("0.2.0", "0.2.0 (wasmCloud 2.11.0)"));
+        assert_eq!(platform_release("version: 0.3.0\n").map(|p| p.name()).as_deref(), Some("0.3.0"));
+        assert!(platform_release("name: x\n").is_none());
+    }
+
+    /// a_package_records_its_layout so one from an older Kompilre is rebuilt instead of served.
+    #[test]
+    fn a_package_records_its_layout() {
+        assert_eq!(parse_layout("layout=3\n"), Some(3));
+        assert_eq!(parse_layout(&format!("layout={PACKAGE_LAYOUT}\n")), Some(PACKAGE_LAYOUT));
+        assert_eq!(parse_layout(""), None);
+        assert_eq!(parse_layout("layout=x\n"), None);
     }
 
     /// packages_go_under_data_api_in_the_export_bucket gives the URL the Meta API looks for.
