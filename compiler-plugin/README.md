@@ -4,7 +4,7 @@ A **wasmCloud Host Plugin** that provides a high-performance, native execution e
 
 ## Overview
 
-Kompilre is a schema-to-deployment pipeline that automates the generation of data-layer WASM components from SQL schemas. While the schema parsing and code generation happen in sandboxed WASM components (`json-compiler` and `schema-compiler`), the **Compiler Host Plugin** handles the "last mile" operations that require host-level permissions:
+Kompilre is a schema-to-deployment pipeline that automates the generation of data-layer WASM components from SQL schemas. While the schema parsing and code generation happen in sandboxed WASM components (`metadata-compiler` and `schema-compiler`), the **Compiler Host Plugin** handles the "last mile" operations that require host-level permissions:
 
 1.  **File Writing**: Synchronizing generated SeaORM entity source code to the host filesystem.
 2.  **Compilation**: Orchestrating a full Rust build using `wash build`.
@@ -16,7 +16,7 @@ Kompilre is a schema-to-deployment pipeline that automates the generation of dat
 ```mermaid
 sequenceDiagram
     participant SQL as SQL Dump
-    participant JC as json-compiler (WASM)
+    participant JC as metadata-compiler (WASM)
     participant SC as schema-compiler (WASM)
     participant CP as compiler-plugin (Host)
     participant OCI as OCI Registry
